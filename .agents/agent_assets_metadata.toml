@@ -1,0 +1,8 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "xJvP52w5OXz2b56Rltyya"
+uri = "file://cyber-link.zip"
+type = "unspecified"
+title = "Cyber Link — Bulk Invoice Sender (Standalone HTML)"
