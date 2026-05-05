@@ -1,4 +1,4 @@
-import express, { type Express } from "express";
+import express, { type Express, type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
@@ -65,6 +65,18 @@ app.use("/api", router);
 // 🛑 404 handler
 app.use((_req, res) => {
   res.status(404).json({ ok: false, error: "Route not found" });
+});
+
+// 🔥 Global error handler — must be last, must have 4 params
+app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
+  logger.error({ err, url: req.url, method: req.method }, "Unhandled error");
+
+  if (res.headersSent) return;
+
+  res.status(500).json({
+    ok: false,
+    error: "Internal Server Error",
+  });
 });
 
 export default app;
