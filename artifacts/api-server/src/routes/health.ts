@@ -8,4 +8,8 @@ router.get("/healthz", (_req, res) => {
   res.json(data);
 });
 
+router.get("/health", (_req, res) => {
+  res.json({ ok: true, status: "healthy", ts: new Date().toISOString() });
+});
+
 export default router;
