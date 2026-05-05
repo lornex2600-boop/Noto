@@ -6,3 +6,9 @@ id = "xJvP52w5OXz2b56Rltyya"
 uri = "file://cyber-link.zip"
 type = "unspecified"
 title = "Cyber Link — Bulk Invoice Sender (Standalone HTML)"
+
+[[outputs]]
+id = "ENwcki1BNkBqOD3d7NUz9"
+uri = "file://cyber-link-source.zip"
+type = "unspecified"
+title = "Cyber Link — Full Source Code (AI-ready)"
