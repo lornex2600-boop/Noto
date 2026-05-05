@@ -1,7 +1,21 @@
 import { Router, type IRouter } from "express";
+import { z } from "zod";
 import dns from "dns/promises";
+import { validateBody } from "../lib/validate";
 
 const router: IRouter = Router();
+
+const emailSchema = z.object({
+  email: z
+    .string()
+    .min(3)
+    .max(254)
+    .trim()
+    .toLowerCase()
+    .refine((v) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v), {
+      message: "Invalid email address format",
+    }),
+});
 
 const DISPOSABLE_DOMAINS = new Set([
   "mailinator.com","guerrillamail.com","tempmail.com","throwam.com","yopmail.com",
@@ -10,19 +24,15 @@ const DISPOSABLE_DOMAINS = new Set([
   "spam4.me","trashmail.com","trashmail.me","trashmail.net","trashmail.at",
   "dispostable.com","mailnull.com","spamgourmet.com","spamgourmet.net",
   "spamgourmet.org","spamherelots.com","tempr.email","discard.email",
-  "fakeinbox.com","maildrop.cc","mailnesia.com","mailnull.com",
-  "spamspot.com","spamthisplease.com","throwam.com","throwam.net",
-  "throwam.org","tempinbox.com","temp-mail.org","tempmail.net",
+  "fakeinbox.com","maildrop.cc","mailnesia.com",
+  "spamspot.com","spamthisplease.com","throwam.net","throwam.org",
+  "tempinbox.com","temp-mail.org","tempmail.net",
   "tempmailer.com","getonemail.com","mailcatch.com","inboxclean.com",
   "trashmail.io","wegwerfmail.de","wegwerfmail.net","wegwerfmail.org",
   "10minutemail.com","10minutemail.net","10minutemail.org","20minutemail.com",
   "mohmal.com","33mail.com","spamgrap.com","mailtemp.info","spamfree24.org",
-  "discard.email","duck.com","anonaddy.com","simplelogin.io","tuta.com",
+  "duck.com","anonaddy.com","simplelogin.io","tuta.com",
 ]);
-
-function isValidFormat(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
-}
 
 async function getMxRecords(domain: string): Promise<{ valid: boolean; records: string[] }> {
   try {
@@ -45,36 +55,12 @@ async function getDomainAge(domain: string): Promise<string> {
   }
 }
 
-router.post("/email/verify", async (req, res) => {
-  const { email } = req.body as { email: string };
+router.post("/email/verify", validateBody(emailSchema), async (req, res, next) => {
+  const { email } = req.body as z.infer<typeof emailSchema>;
 
-  if (!email || typeof email !== "string") {
-    res.status(400).json({ ok: false, error: "email is required" });
-    return;
-  }
-
-  const trimmed = email.trim().toLowerCase();
-  const formatValid = isValidFormat(trimmed);
-
-  if (!formatValid) {
-    res.json({
-      ok: true,
-      result: {
-        email: trimmed,
-        formatValid: false,
-        mxValid: false,
-        isDisposable: false,
-        domainAge: "unknown",
-        score: 0,
-        verdict: "invalid",
-        details: ["Invalid email format"],
-      },
-    });
-    return;
-  }
-
-  const domain = trimmed.split("@")[1];
+  const domain = email.split("@")[1]!;
   const isDisposable = DISPOSABLE_DOMAINS.has(domain);
+
   const [mxResult, domainAge] = await Promise.all([
     getMxRecords(domain),
     getDomainAge(domain),
@@ -83,29 +69,36 @@ router.post("/email/verify", async (req, res) => {
   const details: string[] = [];
   let score = 0;
 
-  if (formatValid) { score += 25; details.push("✓ Valid email format"); }
-  if (mxResult.valid) { score += 35; details.push(`✓ MX records found: ${mxResult.records[0]}`); }
-  else { details.push("✗ No MX records — domain cannot receive email"); }
-  if (!isDisposable) { score += 25; details.push("✓ Not a known disposable domain"); }
-  else { details.push("⚠ Disposable / temporary email domain detected"); }
-  if (domainAge !== "unknown") { score += 15; details.push(`✓ Domain age: ${domainAge}`); }
-  else { details.push("~ Domain age: unknown"); }
+  score += 25;
+  details.push("✓ Valid email format");
 
-  const verdict = score >= 75 ? "deliverable" : score >= 40 ? "risky" : "undeliverable";
+  if (mxResult.valid) {
+    score += 35;
+    details.push(`✓ MX records found: ${mxResult.records[0]}`);
+  } else {
+    details.push("✗ No MX records — domain cannot receive email");
+  }
+
+  if (!isDisposable) {
+    score += 25;
+    details.push("✓ Not a known disposable domain");
+  } else {
+    details.push("✗ Disposable / temporary email domain detected");
+  }
+
+  if (domainAge !== "unknown") {
+    score += 15;
+    details.push(`✓ Domain age: ${domainAge}`);
+  } else {
+    details.push("~ Domain age: unknown");
+  }
+
+  const verdict =
+    score >= 75 ? "deliverable" : score >= 40 ? "risky" : "undeliverable";
 
   res.json({
     ok: true,
-    result: {
-      email: trimmed,
-      formatValid,
-      mxValid: mxResult.valid,
-      mxRecords: mxResult.records,
-      isDisposable,
-      domainAge,
-      score,
-      verdict,
-      details,
-    },
+    result: { email, formatValid: true, mxValid: mxResult.valid, mxRecords: mxResult.records, isDisposable, domainAge, score, verdict, details },
   });
 });
 

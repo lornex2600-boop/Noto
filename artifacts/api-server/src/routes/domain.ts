@@ -1,7 +1,22 @@
 import { Router, type IRouter } from "express";
+import { z } from "zod";
 import dns from "dns/promises";
+import { validateQuery } from "../lib/validate";
 
 const router: IRouter = Router();
+
+const domainQuerySchema = z.object({
+  domain: z
+    .string()
+    .min(3)
+    .max(253)
+    .trim()
+    .toLowerCase()
+    .transform((v) => v.replace(/^https?:\/\//, "").split("/")[0]!)
+    .refine((v) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z]{2,})+$/.test(v), {
+      message: "Must be a valid domain name (e.g. example.com)",
+    }),
+});
 
 async function checkSpf(domain: string): Promise<{ found: boolean; record: string; valid: boolean }> {
   try {
@@ -19,8 +34,7 @@ async function checkDmarc(domain: string): Promise<{ found: boolean; record: str
     const records = await dns.resolveTxt(`_dmarc.${domain}`);
     const dmarc = records.flat().find((r) => r.startsWith("v=DMARC1"));
     if (dmarc) {
-      const policyMatch = dmarc.match(/p=(\w+)/);
-      const policy = policyMatch ? policyMatch[1] : "none";
+      const policy = dmarc.match(/p=(\w+)/)?.[1] ?? "none";
       return { found: true, record: dmarc, policy };
     }
     return { found: false, record: "", policy: "none" };
@@ -29,8 +43,11 @@ async function checkDmarc(domain: string): Promise<{ found: boolean; record: str
   }
 }
 
-async function checkDkim(domain: string, selector = "default"): Promise<{ found: boolean; record: string; selectors: string[] }> {
-  const selectors = ["default", "google", "mail", "smtp", "s1", "s2", "dkim", "key1", "k1", "selector1", "selector2", "mailjet", "sendgrid", "mg", "pm"];
+async function checkDkim(domain: string): Promise<{ found: boolean; record: string; selectors: string[] }> {
+  const selectors = [
+    "default","google","mail","smtp","s1","s2","dkim",
+    "key1","k1","selector1","selector2","mailjet","sendgrid","mg","pm",
+  ];
   const found: string[] = [];
   let foundRecord = "";
 
@@ -43,9 +60,7 @@ async function checkDkim(domain: string, selector = "default"): Promise<{ found:
           found.push(sel);
           if (!foundRecord) foundRecord = flat.substring(0, 80) + "...";
         }
-      } catch {
-        // not found
-      }
+      } catch { /* not found */ }
     })
   );
 
@@ -62,38 +77,23 @@ async function checkMx(domain: string): Promise<{ found: boolean; records: strin
   }
 }
 
-router.get("/domain/auth", async (req, res) => {
-  const domain = req.query["domain"] as string;
-
-  if (!domain) {
-    res.status(400).json({ ok: false, error: "domain query param required" });
-    return;
-  }
-
-  const clean = domain.replace(/^https?:\/\//, "").split("/")[0].toLowerCase();
+router.get("/domain/auth", validateQuery(domainQuerySchema), async (req, res, next) => {
+  const { domain } = req.query as z.infer<typeof domainQuerySchema>;
 
   const [spf, dmarc, dkim, mx] = await Promise.all([
-    checkSpf(clean),
-    checkDmarc(clean),
-    checkDkim(clean),
-    checkMx(clean),
+    checkSpf(domain),
+    checkDmarc(domain),
+    checkDkim(domain),
+    checkMx(domain),
   ]);
 
-  let score = 0;
-  if (spf.valid) score += 25;
-  if (dkim.found) score += 35;
-  if (dmarc.found) score += 30;
-  if (mx.found) score += 10;
+  const score =
+    (spf.valid   ? 25 : 0) +
+    (dkim.found  ? 35 : 0) +
+    (dmarc.found ? 30 : 0) +
+    (mx.found    ? 10 : 0);
 
-  res.json({
-    ok: true,
-    domain: clean,
-    score,
-    spf,
-    dkim,
-    dmarc,
-    mx,
-  });
+  res.json({ ok: true, domain, score, spf, dkim, dmarc, mx });
 });
 
 export default router;
