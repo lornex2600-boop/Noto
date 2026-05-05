@@ -8,6 +8,9 @@ import { logger } from "./lib/logger";
 
 const app: Express = express();
 
+// 🔀 Trust the proxy in front of this server (required for rate-limiter IP detection)
+app.set("trust proxy", 1);
+
 // 🔐 Security headers
 app.use(helmet());
 

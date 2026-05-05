@@ -2,6 +2,7 @@ import { Router, type IRouter } from "express";
 import { z } from "zod";
 import dns from "dns/promises";
 import { validateBody } from "../lib/validate";
+import { safeExecute } from "../lib/safe-execute";
 
 const router: IRouter = Router();
 
@@ -35,71 +36,76 @@ const DISPOSABLE_DOMAINS = new Set([
 ]);
 
 async function getMxRecords(domain: string): Promise<{ valid: boolean; records: string[] }> {
-  try {
-    const records = await dns.resolveMx(domain);
-    records.sort((a, b) => a.priority - b.priority);
-    return { valid: records.length > 0, records: records.map((r) => r.exchange) };
-  } catch {
-    return { valid: false, records: [] };
-  }
+  return safeExecute(
+    async () => {
+      const records = await dns.resolveMx(domain);
+      records.sort((a, b) => a.priority - b.priority);
+      return { valid: records.length > 0, records: records.map((r) => r.exchange) };
+    },
+    2, 300, `mx:${domain}`,
+  ).catch(() => ({ valid: false, records: [] as string[] }));
 }
 
 async function getDomainAge(domain: string): Promise<string> {
-  try {
-    const txt = await dns.resolveTxt(domain);
-    const flat = txt.flat().join(" ").toLowerCase();
-    if (flat.includes("v=spf")) return "established (has SPF)";
-    return "unknown";
-  } catch {
-    return "unknown";
-  }
+  return safeExecute(
+    async () => {
+      const txt = await dns.resolveTxt(domain);
+      const flat = txt.flat().join(" ").toLowerCase();
+      return flat.includes("v=spf") ? "established (has SPF)" : "unknown";
+    },
+    2, 300, `domainAge:${domain}`,
+  ).catch(() => "unknown");
 }
 
 router.post("/email/verify", validateBody(emailSchema), async (req, res, next) => {
-  const { email } = req.body as z.infer<typeof emailSchema>;
+  try {
+    const { email } = req.body as z.infer<typeof emailSchema>;
 
-  const domain = email.split("@")[1]!;
-  const isDisposable = DISPOSABLE_DOMAINS.has(domain);
+    const domain = email.split("@")[1]!;
+    const isDisposable = DISPOSABLE_DOMAINS.has(domain);
 
-  const [mxResult, domainAge] = await Promise.all([
-    getMxRecords(domain),
-    getDomainAge(domain),
-  ]);
+    const [mxResult, domainAge] = await Promise.all([
+      getMxRecords(domain),
+      getDomainAge(domain),
+    ]);
 
-  const details: string[] = [];
-  let score = 0;
+    const details: string[] = [];
+    let score = 0;
 
-  score += 25;
-  details.push("✓ Valid email format");
-
-  if (mxResult.valid) {
-    score += 35;
-    details.push(`✓ MX records found: ${mxResult.records[0]}`);
-  } else {
-    details.push("✗ No MX records — domain cannot receive email");
-  }
-
-  if (!isDisposable) {
     score += 25;
-    details.push("✓ Not a known disposable domain");
-  } else {
-    details.push("✗ Disposable / temporary email domain detected");
+    details.push("✓ Valid email format");
+
+    if (mxResult.valid) {
+      score += 35;
+      details.push(`✓ MX records found: ${mxResult.records[0]}`);
+    } else {
+      details.push("✗ No MX records — domain cannot receive email");
+    }
+
+    if (!isDisposable) {
+      score += 25;
+      details.push("✓ Not a known disposable domain");
+    } else {
+      details.push("✗ Disposable / temporary email domain detected");
+    }
+
+    if (domainAge !== "unknown") {
+      score += 15;
+      details.push(`✓ Domain age: ${domainAge}`);
+    } else {
+      details.push("~ Domain age: unknown");
+    }
+
+    const verdict =
+      score >= 75 ? "deliverable" : score >= 40 ? "risky" : "undeliverable";
+
+    res.json({
+      ok: true,
+      result: { email, formatValid: true, mxValid: mxResult.valid, mxRecords: mxResult.records, isDisposable, domainAge, score, verdict, details },
+    });
+  } catch (err) {
+    next(err);
   }
-
-  if (domainAge !== "unknown") {
-    score += 15;
-    details.push(`✓ Domain age: ${domainAge}`);
-  } else {
-    details.push("~ Domain age: unknown");
-  }
-
-  const verdict =
-    score >= 75 ? "deliverable" : score >= 40 ? "risky" : "undeliverable";
-
-  res.json({
-    ok: true,
-    result: { email, formatValid: true, mxValid: mxResult.valid, mxRecords: mxResult.records, isDisposable, domainAge, score, verdict, details },
-  });
 });
 
 export default router;

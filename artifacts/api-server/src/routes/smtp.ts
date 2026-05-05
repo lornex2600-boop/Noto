@@ -2,6 +2,7 @@ import { Router, type IRouter } from "express";
 import { z } from "zod";
 import nodemailer from "nodemailer";
 import { validateBody } from "../lib/validate";
+import { safeExecute } from "../lib/safe-execute";
 
 const router: IRouter = Router();
 
@@ -14,21 +15,25 @@ const smtpSchema = z.object({
 });
 
 router.post("/smtp/test", validateBody(smtpSchema), async (req, res, next) => {
-  const { host, port, secure, user, pass } = req.body as z.infer<typeof smtpSchema>;
-
-  const transporter = nodemailer.createTransport({
-    host,
-    port,
-    secure,
-    auth: user && pass ? { user, pass } : undefined,
-    connectionTimeout: 8000,
-    greetingTimeout:   5000,
-    socketTimeout:     8000,
-    tls: { rejectUnauthorized: false },
-  });
-
   try {
-    await transporter.verify();
+    const { host, port, secure, user, pass } = req.body as z.infer<typeof smtpSchema>;
+
+    const transporter = nodemailer.createTransport({
+      host,
+      port,
+      secure,
+      auth: user && pass ? { user, pass } : undefined,
+      connectionTimeout: 8000,
+      greetingTimeout:   5000,
+      socketTimeout:     8000,
+      tls: { rejectUnauthorized: false },
+    });
+
+    await safeExecute(
+      () => transporter.verify(),
+      1, 500, `smtp:${host}:${port}`,
+    );
+
     res.json({ ok: true, message: "SMTP connection successful ✓" });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
