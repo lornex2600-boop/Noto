@@ -1,0 +1,157 @@
+Integration Package
+queue.ts — the core engine
+// Drop this anywhere in your server — it handles all job persistence
+import { EventEmitter } from "events";
+import { db, jobsTable } from "@workspace/db"; // swap with your db import
+import { eq, and, lt, inArray, sql } from "drizzle-orm";
+import { withRetry } from "./retry";
+export type JobStatus = "pending" | "processing" | "done" | "failed";
+function makeId() {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+class Queue extends EventEmitter {
+  private processor: ((data: string) => Promise<unknown>) | null = null;
+  private concurrency = 5;
+  private activeCount = 0;
+  private pendingIds: string[] = [];
+  constructor(concurrency = 5) {
+    super();
+    this.setMaxListeners(200);
+    this.concurrency = concurrency;
+    this.startPolling();
+  }
+  // Set your own processor — receives `data` string, return anything
+  process(fn: (data: string) => Promise<unknown>) {
+    this.processor = fn;
+  }
+  async add(data: string) {
+    const id = makeId();
+    const [job] = await db.insert(jobsTable).values({ id, data, status: "pending", attempts: 0 }).returning();
+    this.pendingIds.push(id);
+    this.tick();
+    this.emitStats();
+    return job;
+  }
+  async addBulk(entries: string[]) {
+    if (!entries.length) return [];
+    const rows = entries.map(data => ({ id: makeId(), data, status: "pending" as const, attempts: 0 }));
+    const jobs = await db.insert(jobsTable).values(rows).returning();
+    this.pendingIds.push(...jobs.map(j => j.id));
+    this.tick();
+    this.emitStats();
+    return jobs;
+  }
+  async getJob(id: string) {
+    const [job] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+    return job;
+  }
+  async getStats() {
+    const rows = await db.select({ status: jobsTable.status, count: sql<number>`cast(count(*) as int)` })
+      .from(jobsTable).groupBy(jobsTable.status);
+    const m: Record<string, number> = {};
+    for (const r of rows) m[r.status] = r.count;
+    const pending = m.pending ?? 0, processing = m.processing ?? 0, done = m.done ?? 0, failed = m.failed ?? 0;
+    return { total: pending + processing + done + failed, pending, processing, done, failed };
+  }
+  async cleanup(olderThanHours: number) {
+    const cutoff = new Date(Date.now() - olderThanHours * 3600_000);
+    const deleted = await db.delete(jobsTable)
+      .where(and(inArray(jobsTable.status, ["done", "failed"]), lt(jobsTable.createdAt, cutoff)))
+      .returning({ id: jobsTable.id });
+    if (deleted.length) this.emitStats();
+    return deleted.length;
+  }
+  private async emitStats() {
+    try { this.emit("stats", await this.getStats()); } catch {}
+  }
+  private async startPolling() {
+    while (true) {
+      if (this.activeCount < this.concurrency) {
+        const rows = await db.select({ id: jobsTable.id }).from(jobsTable)
+          .where(eq(jobsTable.status, "pending")).orderBy(jobsTable.createdAt)
+          .limit(this.concurrency - this.activeCount).catch(() => []);
+        for (const r of rows) if (!this.pendingIds.includes(r.id)) this.pendingIds.push(r.id);
+        this.tick();
+      }
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  private tick() {
+    while (this.activeCount < this.concurrency && this.pendingIds.length > 0)
+      this.runJob(this.pendingIds.shift()!);
+  }
+  private async runJob(id: string) {
+    if (!this.processor) return;
+    this.activeCount++;
+    try {
+      await db.update(jobsTable).set({ status: "processing" })
+        .where(and(eq(jobsTable.id, id), eq(jobsTable.status, "pending")));
+      const [job] = await db.select().from(jobsTable).where(eq(jobsTable.id, id));
+      if (!job || job.status !== "processing") { this.activeCount--; this.tick(); return; }
+      this.emit("job", { id, status: "processing" }); this.emitStats();
+      const result = await withRetry(() => this.processor!(job.data), { attempts: 3, baseDelayMs: 200 });
+      await db.update(jobsTable).set({ status: "done", result: JSON.stringify(result), attempts: job.attempts + 1 }).where(eq(jobsTable.id, id));
+      this.emit("job", { id, status: "done" }); this.emitStats();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const [job] = await db.select({ attempts: jobsTable.attempts }).from(jobsTable).where(eq(jobsTable.id, id)).catch(() => [{ attempts: 0 }]);
+      await db.update(jobsTable).set({ status: "failed", error: message, attempts: (job?.attempts ?? 0) + 1 }).where(eq(jobsTable.id, id)).catch(() => {});
+      this.emit("job", { id, status: "failed", error: message }); this.emitStats();
+    } finally {
+      this.activeCount--; this.tick();
+    }
+  }
+}
+export const jobQueue = new Queue(5);
+retry.ts — exponential backoff
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  { attempts = 3, baseDelayMs = 200 } = {}
+): Promise<T> {
+  let lastError: unknown;
+  for (let i = 1; i <= attempts; i++) {
+    try { return await fn(); } catch (err) {
+      lastError = err;
+      if (i < attempts) await new Promise(r => setTimeout(r, baseDelayMs * 2 ** (i - 1)));
+    }
+  }
+  throw lastError;
+}
+Database schema (Drizzle)
+import { pgTable, text, timestamp, integer } from "drizzle-orm/pg-core";
+export const jobsTable = pgTable("jobs", {
+  id:        text("id").primaryKey(),
+  data:      text("data").notNull(),
+  status:    text("status", { enum: ["pending","processing","done","failed"] }).notNull().default("pending"),
+  error:     text("error"),
+  result:    text("result"),
+  attempts:  integer("attempts").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow().$onUpdate(() => new Date()),
+});
+Wire it up in your server entry point
+import { jobQueue } from "./lib/queue";
+// Define what each job actually does — this is YOUR business logic
+jobQueue.process(async (data) => {
+  const email = data;
+  await sendWelcomeEmail(email); // your function here
+  return { sent: true };
+});
+// Optional: connect to SSE broadcaster for real-time dashboard
+jobQueue.on("stats", (stats) => sseManager.broadcast("stats", stats));
+jobQueue.on("job",   (job)   => sseManager.broadcast("job", job));
+Call it from any route
+// Single job
+const job = await jobQueue.add("user@example.com");
+// Bulk (up to 1000)
+const jobs = await jobQueue.addBulk(["a@x.com", "b@x.com", "c@x.com"]);
+// Stats
+const stats = await jobQueue.getStats();
+// → { total, pending, processing, done, failed }
+// Clean up old finished jobs
+const deleted = await jobQueue.cleanup(24); // older than 24 hours
+The only things you need to swap out to plug this into your project:
+
+Replace the db + jobsTable import with your own database client
+Replace the jobQueue.process(...) body with your actual business logic
+Run the DB migration once (drizzle-kit push) to create the jobs table

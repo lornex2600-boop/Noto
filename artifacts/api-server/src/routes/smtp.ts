@@ -18,10 +18,10 @@ router.post("/smtp/test", validateBody(smtpSchema), async (req, res, next) => {
   try {
     const { host, port, secure, user, pass } = req.body as z.infer<typeof smtpSchema>;
 
+    req.log.info({ host, port, secure, hasAuth: !!(user && pass) }, "smtp:test_start");
+
     const transporter = nodemailer.createTransport({
-      host,
-      port,
-      secure,
+      host, port, secure,
       auth: user && pass ? { user, pass } : undefined,
       connectionTimeout: 8000,
       greetingTimeout:   5000,
@@ -34,9 +34,11 @@ router.post("/smtp/test", validateBody(smtpSchema), async (req, res, next) => {
       1, 500, `smtp:${host}:${port}`,
     );
 
+    req.log.info({ host, port }, "smtp:test_success");
     res.json({ ok: true, message: "SMTP connection successful ✓" });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    req.log.warn({ err: message }, "smtp:test_failed");
     res.json({ ok: false, error: message });
   }
 });

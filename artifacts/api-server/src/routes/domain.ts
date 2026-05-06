@@ -67,7 +67,7 @@ async function checkDkim(domain: string): Promise<{ found: boolean; record: stri
         },
         1, 200, `dkim:${sel}._domainkey.${domain}`,
       ).catch(() => { /* selector not found — expected */ });
-    })
+    }),
   );
 
   return { found: found.length > 0, record: foundRecord, selectors: found };
@@ -88,6 +88,8 @@ router.get("/domain/auth", validateQuery(domainQuerySchema), async (req, res, ne
   try {
     const { domain } = res.locals["validatedQuery"] as z.infer<typeof domainQuerySchema>;
 
+    req.log.info({ domain }, "domain:auth_start");
+
     const [spf, dmarc, dkim, mx] = await Promise.all([
       checkSpf(domain),
       checkDmarc(domain),
@@ -100,6 +102,8 @@ router.get("/domain/auth", validateQuery(domainQuerySchema), async (req, res, ne
       (dkim.found  ? 35 : 0) +
       (dmarc.found ? 30 : 0) +
       (mx.found    ? 10 : 0);
+
+    req.log.info({ domain, score, spf: spf.valid, dkim: dkim.found, dmarc: dmarc.found, mx: mx.found }, "domain:auth_done");
 
     res.json({ ok: true, domain, score, spf, dkim, dmarc, mx });
   } catch (err) {

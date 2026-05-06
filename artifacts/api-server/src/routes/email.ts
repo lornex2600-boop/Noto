@@ -60,10 +60,11 @@ async function getDomainAge(domain: string): Promise<string> {
 router.post("/email/verify", validateBody(emailSchema), async (req, res, next) => {
   try {
     const { email } = req.body as z.infer<typeof emailSchema>;
-
     const domain = email.split("@")[1]!;
-    const isDisposable = DISPOSABLE_DOMAINS.has(domain);
 
+    req.log.info({ email, domain }, "email:verify_start");
+
+    const isDisposable = DISPOSABLE_DOMAINS.has(domain);
     const [mxResult, domainAge] = await Promise.all([
       getMxRecords(domain),
       getDomainAge(domain),
@@ -99,9 +100,14 @@ router.post("/email/verify", validateBody(emailSchema), async (req, res, next) =
     const verdict =
       score >= 75 ? "deliverable" : score >= 40 ? "risky" : "undeliverable";
 
+    req.log.info({ email, score, verdict, mxValid: mxResult.valid, isDisposable }, "email:verify_done");
+
     res.json({
       ok: true,
-      result: { email, formatValid: true, mxValid: mxResult.valid, mxRecords: mxResult.records, isDisposable, domainAge, score, verdict, details },
+      result: {
+        email, formatValid: true, mxValid: mxResult.valid,
+        mxRecords: mxResult.records, isDisposable, domainAge, score, verdict, details,
+      },
     });
   } catch (err) {
     next(err);
